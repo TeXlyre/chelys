@@ -9,6 +9,7 @@ use std::thread;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::DialogExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[path = "../../native/runtime_locator.rs"]
 mod runtime_locator;
@@ -16,12 +17,20 @@ mod runtime_locator;
 const MAX_MESSAGE: usize = 2_097_152;
 const MAX_RESPONSE: usize = 8_388_608;
 
+#[derive(Clone, Copy, PartialEq)]
+enum ExitState {
+    Idle,
+    Stopping,
+    Ready,
+}
+
 pub struct InstanceState {
     started_mode: Mutex<OwnerMode>,
     issue: Mutex<Option<String>>,
     pub socket: String,
     pub directory: PathBuf,
     recovery: tokio::sync::Mutex<()>,
+    exit: Mutex<ExitState>,
 }
 
 fn socket_path(directory: &Path) -> String {
@@ -101,7 +110,7 @@ async fn request(socket: &str, message: String, timeout: Duration) -> Result<Val
 async fn command(socket: &str, method: &str, params: Value) -> Result<Value, RpcFailure> {
     let message = json!({ "v": 1, "id": uuid::Uuid::new_v4().to_string(), "method": method, "params": params });
     let effective_method = if method == "peers.call" { message["params"]["method"].as_str().unwrap_or("") } else { method };
-    let timeout = if matches!(effective_method, "recipes.install" | "recipes.uninstall" | "recipes.run" | "recipes.restart" | "recipes.stop" | "recipes.remove") { Duration::from_secs(1860) } else { Duration::from_secs(45) };
+    let timeout = if matches!(effective_method, "recipes.install" | "recipes.update" | "recipes.uninstall" | "recipes.run" | "recipes.restart" | "recipes.stop" | "recipes.remove") { Duration::from_secs(1860) } else { Duration::from_secs(45) };
     let response = request(socket, message.to_string(), timeout).await?;
     if response.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(response.get("result").cloned().unwrap_or(Value::Null))
@@ -256,6 +265,7 @@ pub fn initialize(app: &AppHandle, directory: PathBuf) -> Result<InstanceState, 
         socket,
         directory,
         recovery: tokio::sync::Mutex::new(()),
+        exit: Mutex::new(ExitState::Idle),
     };
     let preference = match ownership::read(&state.directory) {
         Ok(value) => value,
@@ -332,6 +342,9 @@ pub async fn instance_owner_set(
 // Used by the recovery screen and by disconnected RPC calls. This does not
 // require a live backend, and applies the *current* on-disk preference.
 async fn recover_backend(state: &InstanceState, app: &AppHandle) -> Result<(), String> {
+    if *state.exit.lock().unwrap() != ExitState::Idle {
+        return Err("Chelys is shutting down".into());
+    }
     let directory = state.directory.clone();
     let socket = state.socket.clone();
     let app = app.clone();
@@ -364,37 +377,50 @@ pub async fn instance_retry(
     recover_backend(&state, &app).await
 }
 
+// Shared by restart and explicit application exit. A shutdown ACK is not
+// sufficient: wait until the previous backend releases the control socket.
+async fn stop_backend(state: &InstanceState) -> Result<(), String> {
+    let previous = match command(&state.socket, "instance.runtime", json!({})).await {
+        Ok(value) => value,
+        Err(error) if error.recoverable() => return Ok(()),
+        Err(error) => return Err(error.message()),
+    };
+    match command(&state.socket, "instance.shutdown", json!({})).await {
+        Ok(_) => {},
+        Err(error) if error.recoverable() => return Ok(()),
+        Err(error) => return Err(error.message()),
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let probe = tokio::time::timeout(
+            Duration::from_millis(500),
+            command(&state.socket, "instance.runtime", json!({})),
+        ).await;
+        let released = match &probe {
+            Ok(Err(error)) if error.recoverable() => true,
+            Ok(Ok(value)) if value.get("pid") != previous.get("pid") => true,
+            _ => false,
+        };
+        if released { return Ok(()); }
+        if Instant::now() >= deadline {
+            return Err("Backend did not stop within 30 seconds. Retry after it finishes shutting down.".into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tauri::command]
 pub async fn instance_restart(
     app: AppHandle,
     state: tauri::State<'_, InstanceState>,
 ) -> Result<(), String> {
     let _recovery = state.recovery.lock().await;
+    if *state.exit.lock().unwrap() != ExitState::Idle {
+        return Err("Chelys is shutting down".into());
+    }
     // Validate the selected mode before interrupting any live backend.
     ownership::read(&state.directory)?;
-    let running = command(&state.socket, "instance.runtime", json!({})).await.ok();
-    if let Some(previous) = running {
-        command(&state.socket, "instance.shutdown", json!({})).await
-            .map_err(RpcFailure::message)?;
-        // Wait for graceful recipe shutdown and socket release, not just the ACK.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let probe = tokio::time::timeout(
-                Duration::from_millis(500),
-                command(&state.socket, "instance.runtime", json!({})),
-            ).await;
-            let released = match &probe {
-                Ok(Err(error)) if error.recoverable() => true,
-                Ok(Ok(value)) if value.get("pid") != previous.get("pid") => true,
-                _ => false,
-            };
-            if released { break; }
-            if Instant::now() >= deadline {
-                return Err("Backend did not stop within 30 seconds. Retry after it finishes shutting down.".into());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
+    stop_backend(&state).await?;
     recover_backend(&state, &app).await
 }
 
@@ -405,6 +431,9 @@ pub async fn instance_rpc(
     method: String,
     params: Value,
 ) -> Result<Value, String> {
+    if *state.exit.lock().unwrap() != ExitState::Idle {
+        return Err("Chelys is shutting down".into());
+    }
     match command(&state.socket, &method, params.clone()).await {
         Ok(result) => return Ok(result),
         Err(error) if !error.recoverable() => return Err(error.message()),
@@ -412,6 +441,9 @@ pub async fn instance_rpc(
     }
 
     let _recovery = state.recovery.lock().await;
+    if *state.exit.lock().unwrap() != ExitState::Idle {
+        return Err("Chelys is shutting down".into());
+    }
     // A concurrent request might have already reconnected to the same service.
     let disconnected = match command(&state.socket, "instance.runtime", json!({})).await {
         Ok(_) => false,
@@ -469,6 +501,28 @@ pub fn instance_install_cli(app: AppHandle) -> Result<String, String> {
     }
 }
 
-pub fn cleanup(_state: &InstanceState) {
-    // The shared daemon survives closing the UI; CLI and remote clients remain connected.
+pub fn quit(app: &AppHandle, api: tauri::ExitRequestApi) {
+    let state = app.state::<InstanceState>();
+    {
+        let mut exit = state.exit.lock().unwrap();
+        if *exit == ExitState::Ready { return; }
+        api.prevent_exit();
+        if *exit == ExitState::Stopping { return; }
+        *exit = ExitState::Stopping;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<InstanceState>();
+        let _recovery = state.recovery.lock().await;
+        match stop_backend(&state).await {
+            Ok(()) => {
+                *state.exit.lock().unwrap() = ExitState::Ready;
+                app.exit(0);
+            }
+            Err(error) => {
+                *state.exit.lock().unwrap() = ExitState::Idle;
+                app.dialog().message(error).title("Chelys").show(|_| {});
+            }
+        }
+    });
 }

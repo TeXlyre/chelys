@@ -51,6 +51,18 @@ export const getChelysSettings = (): Setting[] => [
 		defaultValue: getSettingDefault('recipeRegistryUrl'),
 	},
 	{
+		id: 'recipeUpdateCheckMinutes',
+		category: t('Recipes'),
+		subcategory: t('Registry'),
+		type: 'number',
+		label: t('Update check interval (minutes)'),
+		description: t('Automatically refresh recipe registries at this interval. Set to 0 to disable periodic checks.'),
+		defaultValue: getSettingDefault('recipeUpdateCheckMinutes'),
+		min: 0,
+		max: 10080,
+		validate: (value) => Number.isInteger(value) && Number(value) >= 0 && Number(value) <= 10080,
+	},
+	{
 		id: 'enableCodedSeeds',
 		category: t('Recipes'),
 		subcategory: t('Registry'),
@@ -220,12 +232,12 @@ export const getChelysSettings = (): Setting[] => [
 		type: 'select',
 		label: t('When closing the window'),
 		description: t(
-			'Choose whether to hide the window or quit Chelys. Only desktop-managed backends stop when the desktop quits',
+			'Choose whether to hide the window or quit Chelys and stop its backend.',
 		),
 		defaultValue: getSettingDefault('closeBehavior'),
 		options: [
 			{ label: t('Hide to system tray'), value: 'tray' },
-			{ label: t('Quit Chelys desktop'), value: 'exit' },
+			{ label: t('Quit Chelys'), value: 'exit' },
 		],
 		onChange: (value) => applyCloseBehavior(value === 'exit'),
 	},

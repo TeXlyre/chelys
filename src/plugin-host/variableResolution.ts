@@ -99,9 +99,11 @@ const dockerPullStep = (docker: DockerMode) => ({
 
 const REGISTRY_REF = /^[^/]*[.:][^/]*\//;
 
+export const canBuildImage = (docker: DockerMode): boolean =>
+	!!(docker.dockerfile || docker.dockerfileUrl || docker.buildSteps?.length);
+
 export const canPullImage = (docker: DockerMode): boolean =>
-	(!!docker.dockerfile || !!docker.dockerfileUrl) &&
-	REGISTRY_REF.test(docker.image);
+	!!docker.image && (!canBuildImage(docker) || REGISTRY_REF.test(docker.image));
 
 export const registryPullSteps = (
 	docker: DockerMode,
@@ -130,13 +132,19 @@ export function resolveRecipe(recipe: Recipe): Recipe {
 
 		const docker = mode as DockerMode;
 		const hasDockerfile = !!docker.dockerfileUrl || !!docker.dockerfile;
+		const buildsImage = docker.buildSteps.some(
+			(step) => step.command === 'docker' &&
+				(step.args[0] === 'build' || (step.args[0] === 'buildx' && step.args[1] === 'build')),
+		);
 
 		docker.buildSteps = [
 			...docker.buildSteps,
 			...(docker.dockerfileUrl && /^https?:\/\//i.test(docker.dockerfileUrl)
 				? [dockerfileDownloadStep(docker.dockerfileUrl)]
 				: []),
-			...(hasDockerfile ? [dockerBuildStep(docker)] : [dockerPullStep(docker)]),
+			...(hasDockerfile
+				? [dockerBuildStep(docker)]
+				: buildsImage ? [] : [dockerPullStep(docker)]),
 		];
 	}
 

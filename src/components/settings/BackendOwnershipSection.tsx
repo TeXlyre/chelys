@@ -15,11 +15,10 @@ type OwnerStatus = {
 
 const descriptions: Record<OwnerMode, string> = {
 	automatic:
-		'Attach to an existing backend, or start one that continues running after the desktop closes.',
+		'Attach to an existing backend, or start one if none is running.',
 	desktop:
 		'Start and stop the backend with the desktop. The CLI can connect while the backend is running.',
-	headless:
-		'The daemon can start independently or when the desktop opens, and remains running after the desktop quits.',
+	headless: 'The daemon can start independently or when the desktop opens.',
 };
 
 // These controls are native profile settings, not account-backed settings.

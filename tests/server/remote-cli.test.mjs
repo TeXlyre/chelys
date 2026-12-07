@@ -318,3 +318,24 @@ test('CLI copies a dedicated invitation and saves it using the existing peers na
 	});
 	assert.equal(saved.requests.at(-1).method, 'peers.connect');
 });
+
+
+test('recipe updates preserve the method by default and accept explicit alternatives', async () => {
+	const ordinary = await runAgainstMock(['recipes', 'update', 'claude-agent']);
+	assert.equal(ordinary.code, 0, ordinary.stderr);
+	assert.equal(ordinary.requests.at(-1).method, 'recipes.update');
+	assert.deepEqual(ordinary.requests.at(-1).params, { id: 'claude-agent' });
+	const preview = await runAgainstMock(['recipes', 'update', 'claude-agent', '--options', '--version', '1.2.3']);
+	assert.equal(preview.code, 0, preview.stderr);
+	assert.equal(preview.requests.at(-1).method, 'recipes.update.options');
+	assert.deepEqual(preview.requests.at(-1).params, { id: 'claude-agent', version: '1.2.3' });
+	const alternate = await runAgainstMock(['recipes', 'update', 'claude-agent', '--mode', 'docker', '--source', 'registry', '--initialize-volumes']);
+	assert.equal(alternate.code, 0, alternate.stderr);
+	assert.deepEqual(alternate.requests.at(-1).params, { id: 'claude-agent', mode: 'docker', source: 'registry', initializeVolumes: true });
+	const install = await runAgainstMock(['recipes', 'install', 'claude-agent', 'docker']);
+	assert.equal(install.code, 0, install.stderr);
+	assert.equal(Object.hasOwn(install.requests.at(-1).params, 'source'), false);
+	const refresh = await runAgainstMock(['recipes', 'registry', '--refresh']);
+	assert.equal(refresh.code, 0, refresh.stderr);
+	assert.equal(refresh.requests.at(-1).method, 'recipes.registry.refresh');
+});

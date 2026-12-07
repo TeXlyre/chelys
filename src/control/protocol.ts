@@ -62,6 +62,7 @@ export function getInstanceId(): string {
 export function commandTimeout(method: string): number {
 	return [
 		'recipes.install',
+		'recipes.update',
 		'recipes.uninstall',
 		'recipes.run',
 		'recipes.restart',

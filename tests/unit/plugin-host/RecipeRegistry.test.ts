@@ -130,6 +130,14 @@ describe('recipe registry', () => {
 		});
 		vi.stubGlobal('fetch', fetchMock);
 
+		const preview = await recipeRegistry.fetchRecipe(entry, '1.0.0', false);
+		expect(preview.modes[0]).toMatchObject({ dockerfileUrl: './Dockerfile' });
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		await recipeRegistry.hydrateRecipe(preview, false);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		await recipeRegistry.inlineDockerfiles(preview);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+
 		const recipe = await recipeRegistry.fetchRecipe(entry, '1.0.0');
 		const docker = recipe.modes[0];
 
@@ -162,4 +170,21 @@ it('preserves manifest categories, falls back to the current registry entry, and
         vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ ...manifest, category })));
         expect((await recipeRegistry.fetchRecipe(entry)).category).toBe(expected);
     }
+});
+
+it('coalesces concurrent refreshes and retains the last successful snapshot on failure', async () => {
+	const fetchMock = vi.fn(async () => jsonResponse({
+		version: '1', categories: [{ id: 'lsp', recipes: [{
+			id: 'test', type: 'lsp', name: 'Test', version: '2.0.0', manifestUrl: 'https://registry.test/recipe.json',
+		}] }],
+	}));
+	vi.stubGlobal('fetch', fetchMock);
+	await Promise.all([recipeRegistry.list(false), recipeRegistry.list(false)]);
+	expect(fetchMock).toHaveBeenCalledTimes(1);
+	expect(recipeRegistry.snapshot().entries[0]?.version).toBe('2.0.0');
+	fetchMock.mockRejectedValueOnce(new Error('offline'));
+	await expect(recipeRegistry.list(false)).rejects.toThrow('No configured recipe registry is reachable');
+	expect(recipeRegistry.snapshot().entries[0]?.version).toBe('2.0.0');
+	expect(recipeRegistry.snapshot().error).toBeTruthy();
+	expect(recipeRegistry.snapshot().refreshing).toBe(false);
 });

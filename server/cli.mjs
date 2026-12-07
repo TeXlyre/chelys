@@ -34,10 +34,10 @@ const usage = `Chelys CLI — one command grammar for local and remote peers
   chelys account {settings|properties|records|secrets} {list|get KEY|set KEY JSON|delete KEY}
   chelys account records {append KEY JSON|remove KEY RECORD_ID}       TeXlyre record entries
   chelys profile {show|set name VALUE|update [--username ...] [--prf HEX|--prf-file FILE|--generate-prf]|rotate-prf}
-  chelys recipes {list|registry|add ID [--version VERSION]|inspect ID|connection ID|logs ID|import FILE|remove ID}
+  chelys recipes {list|registry [--refresh]|add ID [--version VERSION]|inspect ID|connection ID|logs ID|import FILE|remove ID}
   chelys recipes metrics ID [--fields cpu,memory,gpu]   On-demand recipe inspection
   chelys recipes share ID {show|set MODE --fields ...}  Local-only sharing policy
-  chelys recipes {install ID MODE [--source registry|build] [--engine docker|podman]|uninstall ID|run ID|stop ID|restart ID|check ID|cancel ID}
+  chelys recipes {install ID MODE [--source registry|build] [--engine docker|podman]|update ID [--version VERSION] [--options | --mode MODE] [--source registry|build] [--initialize-volumes]|uninstall ID|run ID|stop ID|restart ID|check ID|cancel ID}
   chelys recipes set ID FIELD JSON          Fields: name, category, notes, cwd, typeConfig.KEY, variableValues.KEY
   chelys recipes env {list ID|get ID KEY|set ID KEY VALUE|delete ID KEY}
   chelys access {show|mode disabled|mode peers|mode keys}
@@ -87,6 +87,8 @@ function parseOptions(argv) {
 				'reveal',
 				'password-stdin',
 				'initialize-volumes',
+				'refresh',
+				'options',
 				'help',
 				'local',
 				'generate-prf',
@@ -258,6 +260,7 @@ async function send(
 	request,
 	timeoutMs = [
 		'recipes.install',
+		'recipes.update',
 		'recipes.uninstall',
 		'recipes.run',
 		'recipes.restart',
@@ -393,7 +396,15 @@ function decode(positional, options) {
 			break;
 		case 'recipes':
 			if (sub === 'list') return rpc('recipes.list');
-			if (sub === 'registry') return rpc('recipes.registry.list');
+			if (sub === 'registry') return rpc(options.refresh ? 'recipes.registry.refresh' : 'recipes.registry.list');
+			if (sub === 'update')
+				return rpc(options.options ? 'recipes.update.options' : 'recipes.update', {
+					id: third,
+					...(options.version ? { version: options.version } : {}),
+					...(options.mode ? { mode: options.mode } : {}),
+					...(options.source ? { source: options.source } : {}),
+					...(options['initialize-volumes'] ? { initializeVolumes: true } : {}),
+				});
 			if (sub === 'add')
 				return rpc('recipes.registry.add', {
 					id: third,
@@ -428,7 +439,7 @@ function decode(positional, options) {
 				return rpc('recipes.install', {
 					id: third,
 					mode: fourth,
-					source: options.source || 'build',
+					...(options.source ? { source: options.source } : {}),
 					register: true,
 					...(options.version ? { version: options.version } : {}),
 					...(options.engine ? { engine: options.engine } : {}),

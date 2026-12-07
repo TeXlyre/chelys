@@ -38,6 +38,8 @@ function validate(id: string, value: unknown): void {
 	) {
 		throw new Error('Unknown Chelys theme variant');
 	}
+	if (id === 'recipeUpdateCheckMinutes' && (!Number.isInteger(value) || Number(value) < 0 || Number(value) > 10080))
+		throw new Error('Update check interval must be between 0 and 10080 minutes');
 	const choices: Record<string, string[]> = {
 		defaultContainerEngine: ['docker', 'podman'],
 		recipePlatformOverride: ['auto', 'windows', 'macos', 'linux'],

@@ -17,8 +17,8 @@ import {
 } from '../../plugin-host/types';
 import IconButton from '@texlyre/components/common/IconButton';
 import {
+	CheckIcon,
 	ChevronDownIcon,
-	DownloadIcon,
 	EditIcon,
 	ImportIcon,
 	PlusIcon,
@@ -30,6 +30,8 @@ import {
 	UninstallIcon,
 } from '../common/Icons';
 import RecipeBrowser from './RecipeBrowser';
+import RecipeUpdateButton from './RecipeUpdateButton';
+import RecipeInstallPicker from './RecipeInstallPicker';
 import RecipeForm from './RecipeForm';
 import RecipeImport from './RecipeImport';
 import { localCommand } from '../../control/localClient';
@@ -40,6 +42,7 @@ import {
 	bulkInstallOptions,
 	canBulkInstall,
 	recipeInstallOptions,
+	type InstallMethod,
 } from '../../plugin-host/installOptions';
 import PositionedDropdown from '@texlyre/components/common/PositionedDropdown';
 
@@ -61,8 +64,11 @@ const RecipeList: React.FC<RecipeListProps> = ({ category, onBusyChange }) => {
 		remove,
 		uninstall,
 		updatesAvailable,
-		registry,
-		installFromRegistry,
+		installedMethods,
+		update,
+		refreshRegistry,
+		registryRefreshing,
+		registryError,
 	} = usePluginHost();
 
 	const exclusiveTypes = new Set(pluginTypeRegistry.exclusiveTypes());
@@ -88,13 +94,31 @@ const RecipeList: React.FC<RecipeListProps> = ({ category, onBusyChange }) => {
 	const [editingView, setEditingView] = useState<'guided' | 'files'>('guided');
 	const [expanded, setExpanded] = useState<string | null>(null);
 	const [choosingMode, setChoosingMode] = useState<string | null>(null);
-	const [installMenu, setInstallMenu] = useState<string | null>(null);
-	const [installAnchor, setInstallAnchor] = useState<HTMLElement | null>(null);
 	const [bulkAnchor, setBulkAnchor] = useState<HTMLElement | null>(null);
 	const [bulkRunning, setBulkRunning] = useState(false);
 	const [bulkResult, setBulkResult] = useState('');
 	const [checking, setChecking] = useState<string | null>(null);
 	const [checkError, setCheckError] = useState('');
+	const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
+	const [pendingActions, setPendingActions] = useState<Set<string>>(new Set());
+	const actionLock = useRef(new Set<string>());
+	const perform = async (id: string, action: () => Promise<void>) => {
+		if (actionLock.current.has(id)) return;
+		actionLock.current.add(id);
+		setPendingActions(new Set(actionLock.current));
+		setActionErrors((prev) => ({ ...prev, [id]: '' }));
+		try {
+			await action();
+		} catch (error) {
+			setActionErrors((prev) => ({
+				...prev,
+				[id]: error instanceof Error ? error.message : String(error),
+			}));
+		} finally {
+			actionLock.current.delete(id);
+			setPendingActions(new Set(actionLock.current));
+		}
+	};
 	const bulkLock = useRef(false);
 	const latest = useRef({ recipes, statuses });
 	latest.current = { recipes, statuses };
@@ -170,8 +194,6 @@ const RecipeList: React.FC<RecipeListProps> = ({ category, onBusyChange }) => {
 		bulkLock.current = true;
 		setBulkAnchor(null);
 		setChoosingMode(null);
-		setInstallMenu(null);
-		setInstallAnchor(null);
 		setBulkRunning(true);
 		setBulkResult('');
 		let installed = 0;
@@ -311,15 +333,20 @@ const RecipeList: React.FC<RecipeListProps> = ({ category, onBusyChange }) => {
 							))}
 						</select>
 					)}
+					<IconButton
+						icon={registryRefreshing ? <span className='loading-spinner inline' /> : <RefreshIcon />}
+						label={t('Refresh registries')}
+						tooltip={t('Refresh recipe registries and check for updates.')}
+						disabled={registryRefreshing || bulkRunning}
+						onClick={() => void refreshRegistry().catch(() => undefined)}
+					/>
 					{!selectionMode ? (
-						<button
-							type='button'
-							className='button secondary smaller'
+						<IconButton
+							icon={<CheckIcon />}
+							label={t('Select recipes')}
 							onClick={() => setSelectionMode(true)}
 							disabled={visibleRecipes.length === 0}
-						>
-							{t('Select recipes')}
-						</button>
+						/>
 					) : (
 						<div className='recipe-selection-controls'>
 							<button
@@ -389,6 +416,11 @@ const RecipeList: React.FC<RecipeListProps> = ({ category, onBusyChange }) => {
 				</div>
 			</div>
 
+			{registryError && (
+				<p className='recipe-error' role='alert'>
+					{t('Could not load registry')}: {t(registryError)}
+				</p>
+			)}
 			{selectionMode && (bulkRunning || bulkResult) && (
 				<p role='status'>
 					{bulkRunning ? t('Installing recipes…') : bulkResult}
@@ -405,40 +437,37 @@ const RecipeList: React.FC<RecipeListProps> = ({ category, onBusyChange }) => {
 				const state = status?.state ?? 'not-installed';
 				const definition = pluginTypeRegistry.get(recipe.type);
 				const icon = recipe.icon ?? definition?.icon;
-				const busy = state === 'installing';
+				const busy =
+					state === 'installing' || !!status?.updating || pendingActions.has(recipe.id);
 				const starting = state === 'starting';
 				const stopping = state === 'stopping';
 				const isService = recipe.type === 'service';
-				const installed =
-					state === 'installed' ||
-					state === 'stopped' ||
-					(isService && state === 'error' && status?.mode === 'connect');
+				const installed = !!installedMethods[recipe.id];
 				const running = state === 'running' || !!status?.groupActive;
-				const modeKinds = recipe.modes.map((m) => m.kind);
 				const hasVariables = !!recipe.variables && recipe.variables.length > 0;
 				const updateVersion = updatesAvailable.get(recipe.id);
-				const locked = starting || stopping;
+				const locked = starting || stopping || busy;
 
 				const docker = findMode(recipe, 'docker');
 				const configurable = hasVariables || !!docker;
 				const options = recipeInstallOptions(recipe);
-				const pullable =
-					options.some((option) => option.id === 'docker-build') &&
-					options.some((option) => option.id === 'docker-registry');
+				const picker = choosingMode === recipe.id;
 
 				const beginInstall = (
 					mode: InstallModeKind,
 					source?: DockerInstallSource,
 				) => {
 					setChoosingMode(null);
-					setInstallMenu(null);
-					setInstallAnchor(null);
-					install(recipe.id, mode, source);
+					void perform(recipe.id, () => install(recipe.id, mode, source));
 				};
 
-				const installUpdate = () => {
-					const entry = registry.find((e) => e.id === recipe.id);
-					if (entry) installFromRegistry(entry, updateVersion);
+				const installUpdate = (method?: InstallMethod) => {
+					setChoosingMode(null);
+					if (
+						running &&
+						!window.confirm(t('Update this recipe? It will be stopped and restarted.'))
+					) return;
+					void perform(recipe.id, () => update(recipe.id, updateVersion, method));
 				};
 
 				return (
@@ -485,7 +514,7 @@ const RecipeList: React.FC<RecipeListProps> = ({ category, onBusyChange }) => {
 							<div className='recipe-card-status'>
 								<RendezvousAvatars recipe={recipe} active={running} />
 								<span className={`recipe-state recipe-state-${state}`}>
-									{t(recipeStateLabels[state])}
+									{t(status?.updating ? 'Updating…' : recipeStateLabels[state])}
 								</span>
 							</div>
 						</div>
@@ -559,102 +588,19 @@ const RecipeList: React.FC<RecipeListProps> = ({ category, onBusyChange }) => {
 								{checkError && <small role='alert'>{t(checkError)}</small>}
 							</div>
 						)}
-						{status?.lastError && (
-							<div className='recipe-error'>{t(status.lastError)}</div>
+						{(actionErrors[recipe.id] || status?.lastError) && (
+							<div className='recipe-error' role='alert'>
+								{t(actionErrors[recipe.id] || status?.lastError || '')}
+							</div>
 						)}
 
-						{choosingMode === recipe.id && (
-							<div className='recipe-mode-picker'>
-								<span className='recipe-mode-picker-label'>
-									{t('Choose how to install:')}
-								</span>
-								{modeKinds.map((kind) =>
-									kind === 'docker' && pullable && docker ? (
-										<div
-											key={kind}
-											className='ui-menu-anchor'
-											data-width='content'
-										>
-											<div
-												className='ui-button-group ui-split-button'
-												data-variant='joined'
-											>
-												<button
-													type='button'
-													className='button ui-split-main'
-													onClick={() => beginInstall('docker')}
-												>
-													{t(modeLabel('docker'))}
-												</button>
-												<button
-													type='button'
-													className='button ui-split-toggle'
-													aria-expanded={installMenu === recipe.id}
-													title={t('Container install options')}
-													onClick={(event) => {
-														setInstallAnchor(
-															installMenu === recipe.id
-																? null
-																: event.currentTarget,
-														);
-														setInstallMenu(
-															installMenu === recipe.id ? null : recipe.id,
-														);
-													}}
-												>
-													<ChevronDownIcon />
-												</button>
-											</div>
-											<PositionedDropdown
-												isOpen={installMenu === recipe.id}
-												triggerElement={installAnchor}
-												onClose={() => {
-													setInstallMenu(null);
-													setInstallAnchor(null);
-												}}
-											>
-												<button
-													type='button'
-													className='ui-menu-item'
-													onClick={() => beginInstall('docker')}
-												>
-													<TerminalIcon />
-													<span>{t('Build image locally')}</span>
-												</button>
-												<button
-													type='button'
-													className='ui-menu-item'
-													title={docker.image}
-													onClick={() => beginInstall('docker', 'registry')}
-												>
-													<DownloadIcon />
-													<span>{t('Pull container image')}</span>
-												</button>
-											</PositionedDropdown>
-										</div>
-									) : (
-										<button
-											type='button'
-											key={kind}
-											className='button'
-											onClick={() => beginInstall(kind)}
-										>
-											{t(modeLabel(kind))}
-										</button>
-									),
-								)}
-								<button
-									type='button'
-									className='button'
-									onClick={() => {
-										setChoosingMode(null);
-										setInstallMenu(null);
-										setInstallAnchor(null);
-									}}
-								>
-									{t('Cancel')}
-								</button>
-							</div>
+						{picker && (
+							<RecipeInstallPicker
+								options={options}
+								disabled={bulkRunning || locked}
+								onChoose={(option) => beginInstall(option.mode, option.source)}
+								onCancel={() => setChoosingMode(null)}
+							/>
 						)}
 
 						<div className='recipe-actions'>
@@ -666,9 +612,7 @@ const RecipeList: React.FC<RecipeListProps> = ({ category, onBusyChange }) => {
 									onClick={() =>
 										options.length === 1
 											? beginInstall(options[0].mode, options[0].source)
-											: setChoosingMode(
-													choosingMode === recipe.id ? null : recipe.id,
-												)
+											: setChoosingMode(picker ? null : recipe.id)
 									}
 								>
 									{installed ? t('Reinstall') : t('Install')}
@@ -678,9 +622,9 @@ const RecipeList: React.FC<RecipeListProps> = ({ category, onBusyChange }) => {
 								<button
 									type='button'
 									className='button danger'
-									onClick={() => cancelInstall(recipe.id)}
+									onClick={() => void cancelInstall(recipe.id).catch((error) => setActionErrors((prev) => ({ ...prev, [recipe.id]: String(error) })))}
 								>
-									{t('Stop')}
+									{t('Cancel')}
 								</button>
 							) : running || stopping ? (
 								<button
@@ -719,16 +663,17 @@ const RecipeList: React.FC<RecipeListProps> = ({ category, onBusyChange }) => {
 							)}
 
 							<div className='recipe-actions-utility'>
-								{updateVersion && !running && !starting && !stopping && (
-									<IconButton
-										icon={<RefreshIcon />}
-										label={t('Update')}
-										tooltip={t('Install v{version} from the registry.', {
-											version: updateVersion,
-										})}
-										variant='warn'
+								{updateVersion && !starting && !stopping && (
+									<RecipeUpdateButton
+										key={`${recipe.id}:${updateVersion}:${installedMethods[recipe.id] ?? ''}`}
+										recipeId={recipe.id}
+										version={updateVersion}
+										installed={installed}
 										disabled={bulkRunning || busy}
-										onClick={installUpdate}
+										onUpdate={installUpdate}
+										onError={(error) =>
+											setActionErrors((prev) => ({ ...prev, [recipe.id]: error }))
+										}
 									/>
 								)}
 								{configurable && (

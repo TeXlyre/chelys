@@ -131,6 +131,7 @@ export type RecipeRuntimeState =
 	| 'error';
 
 export interface RecipeStatus {
+	updating?: boolean;
 	groupActive?: boolean;
 	recipeId: string;
 	state: RecipeRuntimeState;

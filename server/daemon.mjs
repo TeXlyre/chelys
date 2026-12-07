@@ -71,6 +71,11 @@ export async function runServer({ wsPort = 0 } = {}) {
 	const local = createLocalServer((message) =>
 		execute(message, { transport: 'local' }),
 	);
+	const localConnections = new Set();
+	local.on('connection', (socket) => {
+		localConnections.add(socket);
+		socket.once('close', () => localConnections.delete(socket));
+	});
 	await withStartupClaim(async () => {
 		const preferred = ownerPreference();
 		if (preferred === 'desktop' && !desktopManaged)
@@ -267,6 +272,7 @@ export async function runServer({ wsPort = 0 } = {}) {
 			}
 		}
 		let shutdown = null;
+		let closing = null;
 		execute = async (message, origin) => {
 			// Local-only process lifecycle control. Never expose this via remote keys.
 			if (origin.transport === 'local') {
@@ -292,9 +298,13 @@ export async function runServer({ wsPort = 0 } = {}) {
 					return { v: 1, id: request.id, ok: true, result: { stopping: true } };
 				}
 			}
-			return handleRpc(message, (request) =>
-				chelysControl.execute(request, { ...origin, apiKey: request.apiKey }),
-			);
+			return handleRpc(message, (request) => {
+				if (closing) throw new Error('Chelys is shutting down');
+				return chelysControl.execute(request, {
+					...origin,
+					apiKey: request.apiKey,
+				});
+			});
 		};
 		let websocket = null;
 		if (wsPort) {
@@ -329,7 +339,6 @@ export async function runServer({ wsPort = 0 } = {}) {
 			`[Chelys] ${desktopManaged ? 'Desktop-managed' : 'Headless'} runtime listening on`,
 			socketPath,
 		);
-		let closing = null;
 		let ownerWatch = null;
 		shutdown = () => {
 			if (closing) return closing;
@@ -340,8 +349,15 @@ export async function runServer({ wsPort = 0 } = {}) {
 				rendezvousPresence.stopAll();
 				stopAccountConnection();
 				await stopAllProcesses();
-				await new Promise((resolve) => local.close(resolve));
-				if (websocket) await new Promise((resolve) => websocket.close(resolve));
+				// Disconnect clients so an open connection cannot keep the daemon alive.
+				if (websocket) {
+					for (const client of websocket.clients) client.terminate();
+					await new Promise((resolve) => websocket.close(resolve));
+				}
+				await new Promise((resolve) => {
+					local.close(resolve);
+					for (const socket of localConnections) socket.destroy();
+				});
 				if (process.platform !== 'win32') {
 					try {
 						fs.unlinkSync(socketPath);

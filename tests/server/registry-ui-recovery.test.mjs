@@ -54,14 +54,11 @@ test('transient failures are cleared on account recovery and recipe readiness re
 		host,
 		/void refresh\(\)\s*\.then\(\(\) => \{\s*if \(alive\) setIsReady\(true\);\s*\}\)/,
 	);
-	assert.match(host, /const updatesAvailable = useMemo\(/);
-	assert.match(
-		host,
-		/const entries = await localCommand<RegistryEntry\[\]>\(\s*'recipes\.registry\.refresh',?\s*\);\s*setRegistry\(entries\)/,
-	);
-	const registryRoutine = host.match(
-		/const refreshRegistry = async \(\) => \{([\s\S]*?)\n\t\};/,
-	)?.[1];
-	assert.ok(registryRoutine);
-	assert.doesNotMatch(registryRoutine, /await refresh\(\)/);
+	assert.match(host, /setUpdatesAvailable\(new Map\(Object.entries\(snapshot.updates\)\)\)/);
+	assert.doesNotMatch(host, /found\.version !== recipe\.version/);
+	assert.match(host, /await localCommand\('recipes\.registry\.refresh'\)/);
+	assert.match(host, /setRegistryState\(snapshot.registry\)/);
+	const commands = read('src/control/commands.ts');
+	assert.match(commands, /recipeManager.checkForUpdates\(registry.entries\)/);
+	assert.match(read('src/runtime/lifecycle.ts'), /recipeRegistry.startUpdateChecks\(\)/);
 });

@@ -4,6 +4,7 @@ import { chelysAccountSyncService } from '@texlyre/services/ChelysAccountSyncSer
 import { setActiveAccountId } from '../plugin-host/activeAccount';
 import { getStoredSetting } from '../config';
 import { synchronizeCollaborationSettings } from './collaborationSettings';
+import { recipeRegistry } from '../plugin-host/RecipeRegistry';
 import { recipeManager } from '../plugin-host/RecipeManager';
 import { registerChelysPlugins } from './registerPlugins';
 import { remoteControlHost } from '../control/webrtc';
@@ -27,6 +28,7 @@ export function validateCredentials(credentials: Credentials): void {
 export async function initializeChelysRecipes(): Promise<void> {
 	registerChelysPlugins();
 	await recipeManager.initialize();
+	recipeRegistry.startUpdateChecks();
 }
 export async function startAccountConnection(
 	roomId: string,

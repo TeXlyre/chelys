@@ -68,6 +68,8 @@ const PERMISSION_BY_METHOD: Record<string, Permission> = {
 	'recipes.stop': 'recipes.run',
 	'recipes.restart': 'recipes.run',
 	'recipes.install': 'recipes.install',
+	'recipes.update': 'recipes.install',
+	'recipes.update.options': 'recipes.read',
 	'recipes.uninstall': 'recipes.install',
 	'recipes.import': 'recipes.edit',
 	'recipes.set': 'recipes.edit',
@@ -320,6 +322,7 @@ export class ChelysControl {
 		if (remote) {
 			const managed = new Set([
 				'recipes.install',
+				'recipes.update',
 				'recipes.uninstall',
 				'recipes.run',
 				'recipes.stop',
@@ -379,7 +382,7 @@ export class ChelysControl {
 					);
 				return existing;
 			}
-			const entry = (await recipeRegistry.list(false)).find(
+			const entry = (await recipeRegistry.list()).find(
 				(recipe) => recipe.id === recipeId,
 			);
 			if (!entry)
@@ -445,8 +448,15 @@ export class ChelysControl {
 			case 'recipes.service.check':
 				await recipeManager.refreshServiceMembers(id());
 				return { checked: true };
-			case 'recipes.snapshot':
+			case 'recipes.snapshot': {
+				const registry = recipeRegistry.snapshot();
+				const installedMethods = recipeManager.installedMethods();
 				return {
+					registry,
+					updates: Object.fromEntries(recipeManager.checkForUpdates(registry.entries)),
+					installed: Object.keys(installedMethods),
+					installedMethods,
+					installedVersions: recipeManager.installedVersions(),
 					members: Object.fromEntries(
 						recipeManager
 							.listRecipes()
@@ -471,6 +481,7 @@ export class ChelysControl {
 							]),
 					),
 				};
+			}
 			case 'recipes.save': {
 				const recipe = asObject(p.recipe) as unknown as Recipe;
 				if (
@@ -953,6 +964,30 @@ export class ChelysControl {
 				await recipeManager.remove(id());
 				this.notifyRecipe(method, id());
 				return { removed: true };
+			case 'recipes.update.options':
+				return recipeManager.updateOptions(id(), p.version === undefined ? undefined : asString(p.version, 'Version'));
+			case 'recipes.update': {
+				const recipeId = id();
+				if (p.mode !== undefined && !['system', 'docker', 'connect'].includes(String(p.mode)))
+					throw Error('Mode must be system, docker or connect');
+				if (p.source !== undefined && (p.mode !== 'docker' || !['registry', 'build'].includes(String(p.source))))
+					throw Error('Container source requires container mode');
+				await accessPolicy.authorize(origin, 'recipes.edit');
+				const status = recipeManager.getStatus(recipeId);
+				if (status?.state === 'running' || status?.groupActive) {
+					await accessPolicy.authorize(origin, 'recipes.run');
+					await recipeManager.authorizeServiceMembers(recipeId, 'run', memberAuthorization('recipes.run'));
+				}
+				await recipeManager.authorizeServiceMembers(recipeId, 'install', memberAuthorization('recipes.install'));
+				await recipeManager.update(
+					recipeId,
+					p.version === undefined ? undefined : asString(p.version, 'Version'),
+					memberAuthorization('recipes.install'),
+					{ mode: p.mode as InstallModeKind | undefined, source: p.source as DockerInstallSource | undefined, initializeVolumes: p.initializeVolumes === true },
+				);
+				this.notifyRecipe(method, recipeId);
+				return safeStatus(recipeId, remote);
+			}
 			case 'recipes.install': {
 				const recipeId = id();
 				if (!['system', 'docker', 'connect'].includes(String(p.mode)))
@@ -1042,7 +1077,6 @@ export class ChelysControl {
 				return Object.keys(recipeById(id()).env);
 			case 'recipes.registry.list':
 			case 'recipes.registry.refresh':
-				if (method === 'recipes.registry.refresh') recipeRegistry.clearCache();
 				return (
 					await recipeRegistry.list(
 						method === 'recipes.registry.list' && p.refresh !== true,

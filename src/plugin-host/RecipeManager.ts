@@ -12,8 +12,17 @@ import {
 import { pluginTypeRegistry } from './PluginTypeRegistry';
 import { processSupervisorService } from './ProcessSupervisorService';
 import { withSanitizedIcon } from './recipeIcon';
+import { isNewerRecipeVersion } from './recipeVersion';
 import { recipeRegistry } from './RecipeRegistry';
 import { recipeStore } from './RecipeStore';
+import {
+	installedMethodId,
+	recipeInstallOptions,
+	recipeUpdateOptions,
+	resolveInstallOption,
+	resolveUpdateOption,
+	type RecipeUpdateOptions,
+} from './installOptions';
 import {
 	effectiveValues,
 	registryPullSteps,
@@ -74,6 +83,7 @@ interface InstalledRecord {
 	mode: InstallModeKind;
 	version?: string;
 	containerEngine?: ContainerEngine;
+	source?: DockerInstallSource;
 }
 
 const containerName = (recipeId: string): string =>
@@ -95,6 +105,7 @@ class RecipeManager {
 	private reattached = new Set<string>();
 	private cancelling = new Set<string>();
 	private starting = new Map<string, Promise<void>>();
+	private updating = new Set<string>();
 	private installing = new Map<string, Promise<void>>();
 	private memberSetup = new Map<string, Promise<void>>();
 	private remoteChecks = new Map<string, Map<string, string>>();
@@ -320,6 +331,23 @@ class RecipeManager {
 		return Array.from(this.recipes.values());
 	}
 
+	installedMethods(): Record<string, string> {
+		const records = this.readInstalled();
+		return Object.fromEntries([...this.recipes.values()].flatMap((recipe) => {
+			const record = records.get(recipe.id);
+			return record ? [[recipe.id, installedMethodId(recipe, record)] as const] : [];
+		}));
+	}
+
+	installedVersions(): Record<string, string | null> {
+		const records = this.readInstalled();
+		return Object.fromEntries(
+			[...records]
+				.filter(([id]) => this.recipes.has(id))
+				.map(([id, record]) => [id, record.version ?? null]),
+		);
+	}
+
 	isInstalled(recipeId: string): boolean {
 		return this.readInstalled().has(recipeId);
 	}
@@ -516,7 +544,10 @@ class RecipeManager {
 				recipe.modes.find((item) => item.kind === 'docker')?.kind ??
 				recipe.modes[0]?.kind;
 			if (!mode) throw Error(`No install mode for ${id}`);
-			await this.install(id, mode, source);
+			const choices = recipeInstallOptions(recipe).filter((option) => option.mode === mode);
+			const choice = choices.find((option) => option.source === source) ?? choices[0];
+			if (!choice) throw Error(`No install mode for ${id}`);
+			await this.install(id, choice.mode, choice.source);
 			if (
 				!this.readInstalled().has(id) ||
 				this.statuses.get(id)?.state === 'error'
@@ -585,8 +616,10 @@ class RecipeManager {
 		return () => this.listeners.delete(listener);
 	}
 
-	async save(recipe: Recipe): Promise<Recipe> {
+	async save(recipe: Recipe, updating = false): Promise<Recipe> {
 		const id = recipe.id || nanoid();
+		if (!updating && (this.updating.has(id) || this.installing.has(id)))
+			throw Error('Recipe operation in progress');
 		const stored: Recipe = withSanitizedIcon({
 			...recipe,
 			id,
@@ -611,6 +644,7 @@ class RecipeManager {
 				)
 					throw Error('Nested services are not supported');
 			if (
+				!updating &&
 				['running', 'starting', 'installing', 'stopping'].includes(
 					this.statuses.get(id)?.state ?? '',
 				)
@@ -638,7 +672,16 @@ class RecipeManager {
 			});
 		}
 
-		await this.persistUserRecipes();
+		try {
+			await this.persistUserRecipes();
+		} catch (error) {
+			if (previous) this.recipes.set(id, previous);
+			else {
+				this.recipes.delete(id);
+				this.statuses.delete(id);
+			}
+			throw error;
+		}
 		this.emit();
 
 		return stored;
@@ -657,8 +700,12 @@ class RecipeManager {
 	}
 
 	async cancelInstall(recipeId: string): Promise<void> {
+		if (!this.installing.has(recipeId) && !this.updating.has(recipeId)) return;
 		this.cancelling.add(recipeId);
-		if (this.recipes.get(recipeId)?.type === SERVICE_TYPE) return;
+		if (
+			this.recipes.get(recipeId)?.type === SERVICE_TYPE ||
+			(this.updating.has(recipeId) && !this.installing.has(recipeId))
+		) return;
 		await processSupervisorService.stop(recipeId);
 	}
 
@@ -710,15 +757,25 @@ class RecipeManager {
 	async install(
 		recipeId: string,
 		mode: InstallModeKind,
-		source: DockerInstallSource = 'build',
+		source: DockerInstallSource | undefined = undefined,
 		options: {
 			initializeVolumes?: boolean;
 			authorizeMember?: ServiceMemberAuthorization;
 		} = {},
 	): Promise<void> {
+		if (this.updating.has(recipeId))
+			throw Error('Recipe update in progress');
 		const pending = this.installing.get(recipeId);
 		if (pending) return pending;
-		const operation = this.installOnce(recipeId, mode, source, options);
+		if (
+			['running', 'starting', 'stopping'].includes(
+				this.statuses.get(recipeId)?.state ?? '',
+			)
+		) throw Error('Stop the recipe before reinstalling');
+		const recipe = this.recipes.get(recipeId);
+		if (!recipe) throw Error('Recipe not found');
+		const option = resolveInstallOption(recipe, mode, source);
+		const operation = this.installOnce(recipeId, mode, option.source ?? 'build', options);
 		this.installing.set(recipeId, operation);
 		try {
 			await operation;
@@ -735,8 +792,9 @@ class RecipeManager {
 			initializeVolumes?: boolean;
 			authorizeMember?: ServiceMemberAuthorization;
 		},
+		candidate?: Recipe,
 	): Promise<void> {
-		const base = this.recipes.get(recipeId);
+		const base = candidate ?? this.recipes.get(recipeId);
 		if (!base) return;
 		if (base.type === SERVICE_TYPE) {
 			if (mode !== 'connect') throw Error('Services use group installation');
@@ -764,6 +822,7 @@ class RecipeManager {
 				}
 				if (this.cancelling.has(recipeId))
 					throw Error('Service installation cancelled');
+				if (candidate) await this.save(candidate, true);
 				this.setInstalled(recipeId, { mode, version: base.version });
 				this.patch(recipeId, { state: 'installed' });
 			} catch (error) {
@@ -777,10 +836,6 @@ class RecipeManager {
 			return;
 		}
 
-		const recipe = await this.resolveForCurrentPlatform(base);
-		const containerEngine =
-			mode === 'docker' ? this.containerEngineForInstall(recipeId) : undefined;
-
 		this.patch(recipeId, {
 			state: 'installing',
 			mode,
@@ -789,7 +844,23 @@ class RecipeManager {
 		});
 
 		try {
-			const workdir = (await materializeRecipeFiles(recipe)) ?? undefined;
+			// A registry pull does not need the Dockerfile. Fetch it only if a later build needs it.
+			const input = mode === 'docker' && source === 'build' && base.source === 'registry'
+				? structuredClone(base)
+				: base;
+			if (input !== base) await recipeRegistry.inlineDockerfiles(input);
+			const recipe = await this.resolveForCurrentPlatform(input);
+			const previous = this.readInstalled().get(recipeId);
+			const containerEngine =
+				mode === 'docker'
+					? candidate && previous?.mode === 'docker'
+						? this.containerEngineForRuntime(recipeId)
+						: this.containerEngineForInstall(recipeId)
+					: undefined;
+			const workdir =
+				mode === 'connect' || (mode === 'docker' && source === 'registry')
+					? undefined
+					: (await materializeRecipeFiles(recipe)) ?? undefined;
 
 			if (mode === 'system') {
 				const system = findMode(recipe, 'system');
@@ -815,13 +886,35 @@ class RecipeManager {
 					workdir,
 					containerEngine,
 				);
-			} else if (mode === 'connect') {
+			} else if (mode === 'connect' && !findMode(recipe, 'connect')) {
+				throw Error('Connect mode not supported');
 			}
-
+			if (this.cancelling.has(recipeId)) throw Error('Install cancelled');
+			// A stopped container still points at the old image/configuration. Never remove volumes.
+			if (containerEngine || previous?.mode === 'docker') {
+				const engines = new Set<ContainerEngine>();
+				if (containerEngine) engines.add(containerEngine);
+				if (previous?.mode === 'docker')
+					engines.add(previous.containerEngine ?? 'docker');
+				for (const engine of engines) {
+					const state = await this.inspectContainer(recipeId, engine);
+					if (state === 'running')
+						throw Error('Stop the recipe before reinstalling');
+					if (state === 'stopped') {
+						const code = await processSupervisorService.runCommand(
+							`${recipeId}-rm`,
+							{ command: engine, args: ['rm', containerName(recipeId)], env: {} },
+						);
+						if (code !== 0) throw Error('Could not remove obsolete container');
+					}
+				}
+			}
+			if (candidate) await this.save(candidate, true);
 			this.setInstalled(recipeId, {
 				mode,
-				version: this.recipes.get(recipeId)?.version,
+				version: base.version,
 				containerEngine,
+				...(mode === 'docker' ? { source } : {}),
 			});
 
 			this.patch(recipeId, { state: 'installed' });
@@ -838,6 +931,8 @@ class RecipeManager {
 		recipeId: string,
 		authorizeMember?: ServiceMemberAuthorization,
 	): Promise<void> {
+		if (this.updating.has(recipeId) || this.installing.has(recipeId))
+			throw Error('Recipe installation in progress');
 		const pending = this.starting.get(recipeId);
 		if (pending) return pending;
 		const operation = this.runOnce(recipeId, authorizeMember);
@@ -1002,7 +1097,9 @@ class RecipeManager {
 		}
 	}
 
-	async stop(recipeId: string): Promise<void> {
+	async stop(recipeId: string, updating = false): Promise<void> {
+		if (!updating && (this.updating.has(recipeId) || this.installing.has(recipeId)))
+			throw Error('Recipe operation in progress');
 		// A stop racing with a pending start must win, not leave a late container behind.
 		await this.starting.get(recipeId);
 		if (this.recipes.get(recipeId)?.type === SERVICE_TYPE) {
@@ -1052,6 +1149,8 @@ class RecipeManager {
 		recipeId: string,
 		values: Record<string, string>,
 	): Promise<void> {
+		if (this.updating.has(recipeId) || this.installing.has(recipeId))
+			throw Error('Recipe operation in progress');
 		const recipe = this.recipes.get(recipeId);
 		if (!recipe) return;
 
@@ -1082,7 +1181,15 @@ class RecipeManager {
 		entry: RegistryEntry,
 		version?: string,
 	): Promise<Recipe> {
-		const recipe = await recipeRegistry.fetchRecipe(entry, version);
+		return this.save(await this.fetchRegistryRecipe(entry, version));
+	}
+
+	private async fetchRegistryRecipe(
+		entry: RegistryEntry,
+		version?: string,
+		includeAssets = true,
+	): Promise<Recipe> {
+		const recipe = await recipeRegistry.fetchRecipe(entry, version, includeAssets);
 		if (
 			recipe.id !== entry.id ||
 			recipe.type !== entry.type ||
@@ -1096,10 +1203,124 @@ class RecipeManager {
 				'Registry recipe manifest is invalid or does not match the selected entry',
 			);
 		}
-		return this.save(recipe);
+		return recipe;
+	}
+
+	private async fetchUpdate(base: Recipe, version?: string): Promise<Recipe> {
+		if (base.source !== 'registry') throw Error('Recipe is not registered from a registry');
+		const entries = await recipeRegistry.list();
+		const entry = entries.find((item) => item.id === base.id);
+		const record = this.readInstalled().get(base.id);
+		const target = version ?? this.checkForUpdates(entries).get(base.id);
+		if (!entry || !target || !isNewerRecipeVersion(target, record?.version ?? base.version ?? ''))
+			throw Error('No newer recipe version available');
+		return this.fetchRegistryRecipe(entry, target, false);
+	}
+
+	async updateOptions(recipeId: string, version?: string): Promise<RecipeUpdateOptions> {
+		const base = this.recipes.get(recipeId);
+		if (!base) throw Error('Recipe not found');
+		const next = await this.fetchUpdate(base, version);
+		return recipeUpdateOptions(base, next, this.readInstalled().get(recipeId));
+	}
+
+	async update(
+		recipeId: string,
+		version?: string,
+		authorizeMember?: ServiceMemberAuthorization,
+		options: { mode?: InstallModeKind; source?: DockerInstallSource; initializeVolumes?: boolean } = {},
+	): Promise<void> {
+		const base = this.recipes.get(recipeId);
+		const status = this.statuses.get(recipeId);
+		if (!base || base.source !== 'registry')
+			throw Error('Recipe is not registered from a registry');
+		if (
+			this.updating.has(recipeId) ||
+			this.installing.has(recipeId) ||
+			this.starting.has(recipeId) ||
+			status?.state === 'stopping'
+		) throw Error('Recipe operation in progress');
+		this.updating.add(recipeId);
+		const record = this.readInstalled().get(recipeId);
+		const wasRunning = status?.state === 'running' || !!this.getStatus(recipeId)?.groupActive;
+		let stopped = false;
+		try {
+			this.patch(recipeId, {
+				state: 'installing',
+				updating: true,
+				lastError: null,
+				logTail: [],
+			});
+			const next = await this.fetchUpdate(base, version);
+			const choices = recipeUpdateOptions(base, next, record);
+			const choice = record ? resolveUpdateOption(choices, options.mode, options.source) : undefined;
+			if (!record && (options.mode || options.source))
+				throw Error('Install the recipe after updating its definition');
+			await recipeRegistry.hydrateRecipe(next, choice?.mode === 'docker' && choice.source === 'build');
+			const candidate: Recipe = {
+				...next,
+				variableValues: base.variableValues,
+				selectedMode: choice?.mode ?? (next.modes.some((mode) => mode.kind === base.selectedMode) ? base.selectedMode : next.selectedMode),
+				env: { ...next.env, ...base.env },
+				typeConfig: { ...next.typeConfig, ...base.typeConfig },
+				...(base.cwd !== undefined ? { cwd: base.cwd } : {}),
+			};
+			if (this.cancelling.has(recipeId)) throw Error('Install cancelled');
+			if (record && choice) {
+				if (wasRunning) {
+					await this.stop(recipeId, true);
+					if (this.statuses.get(recipeId)?.state !== 'stopped')
+						throw Error(this.statuses.get(recipeId)?.lastError ?? 'Could not stop recipe');
+					stopped = true;
+				}
+				if (this.cancelling.has(recipeId)) throw Error('Install cancelled');
+				const operation = this.installOnce(
+					recipeId, choice.mode, choice.source ?? 'build',
+					{ authorizeMember, initializeVolumes: options.initializeVolumes }, candidate,
+				);
+				this.installing.set(recipeId, operation);
+				try {
+					await operation;
+				} finally {
+					this.installing.delete(recipeId);
+				}
+				if (this.statuses.get(recipeId)?.state === 'error')
+					throw Error(this.statuses.get(recipeId)?.lastError ?? 'Install failed');
+				if (wasRunning) {
+					await this.runOnce(recipeId, authorizeMember);
+					if (this.statuses.get(recipeId)?.state !== 'running')
+						throw Error(this.statuses.get(recipeId)?.lastError ?? 'Could not restart recipe');
+				} else if (status?.state === 'stopped')
+					this.patch(recipeId, { state: 'stopped' });
+			} else {
+				await this.save(candidate, true);
+				this.patch(recipeId, { state: 'not-installed', mode: candidate.selectedMode ?? null });
+			}
+		} catch (error) {
+			const message = errorMessage(error, 'Recipe update failed');
+			if (this.recipes.get(recipeId)?.version === base.version && wasRunning) {
+				if (stopped) {
+					this.patch(recipeId, { state: 'stopped', mode: record?.mode ?? null });
+					await this.runOnce(recipeId, authorizeMember);
+				} else if (this.statuses.get(recipeId)?.state !== 'error')
+					this.patch(recipeId, { state: 'running' });
+			} else if (this.statuses.get(recipeId)?.state !== 'error')
+				this.patch(recipeId, { state: status?.state === 'not-installed' ? 'not-installed' : 'error' });
+			this.patch(recipeId, {
+				lastError: message,
+				...(this.recipes.get(recipeId)?.version === base.version ? { mode: record?.mode ?? status?.mode ?? null } : {}),
+			});
+			throw error;
+		} finally {
+			this.cancelling.delete(recipeId);
+			this.updating.delete(recipeId);
+			this.patch(recipeId, { updating: false });
+		}
 	}
 
 	async uninstall(recipeId: string): Promise<void> {
+		if (this.updating.has(recipeId) || this.installing.has(recipeId))
+			throw Error('Recipe operation in progress');
 		if (this.recipes.get(recipeId)?.type === SERVICE_TYPE) {
 			await this.stop(recipeId);
 			this.setInstalled(recipeId, null);
@@ -1172,13 +1393,12 @@ class RecipeManager {
 			if (recipe.source !== 'registry') continue;
 
 			const record = installed.get(recipe.id);
-			if (!record) continue;
 
 			const entry = entries.find((e) => e.id === recipe.id);
-			const latest = entry?.versions?.[0]?.version ?? entry?.version;
-			const current = record.version ?? recipe.version;
+			const latest = entry?.version ?? entry?.versions?.[0]?.version;
+			const current = record?.version ?? recipe.version;
 
-			if (latest && current && latest !== current) {
+			if (latest && current && isNewerRecipeVersion(latest, current)) {
 				updates.set(recipe.id, latest);
 			}
 		}
@@ -1226,6 +1446,7 @@ class RecipeManager {
 
 	private async inspectContainer(
 		recipeId: string,
+		engine = this.containerEngineForRuntime(recipeId),
 	): Promise<ExistingContainerState> {
 		const name = containerName(recipeId);
 		const handleId = `${recipeId}-inspect-${nanoid(6)}`;
@@ -1235,7 +1456,7 @@ class RecipeManager {
 		});
 		try {
 			const code = await processSupervisorService.runCommand(handleId, {
-				command: this.containerEngineForRuntime(recipeId),
+				command: engine,
 				args: ['container', 'inspect', '--format', '{{.State.Status}}', name],
 				env: {},
 			});

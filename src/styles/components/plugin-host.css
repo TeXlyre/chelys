@@ -16,9 +16,12 @@
 	margin: 0 auto;
 }
 
-.recipe-list,
-.recipe-browser {
+.recipe-list {
 	padding-bottom: var(--space-md);
+}
+
+.recipe-browser {
+	overflow: hidden;
 }
 
 .recipe-list-header,
@@ -84,6 +87,8 @@
 }
 
 .recipe-list-controls {
+	--ui-icon-button-size: var(--button-height-sm);
+	--ui-icon-button-radius: var(--ui-button-radius, var(--radius-sm));
 	margin-inline-start: auto;
 }
 
@@ -106,6 +111,7 @@
 
 .recipe-browser-header {
 	display: flex;
+	flex-shrink: 0;
 	justify-content: space-between;
 	align-items: center;
 	gap: var(--space-sm);
@@ -117,16 +123,38 @@
 }
 
 .recipe-browser-controls {
+	--ui-icon-button-size: var(--ui-field-control-height);
+	--ui-icon-button-radius: var(
+		--ui-search-control-radius,
+		var(--ui-field-control-radius, var(--radius-sm))
+	);
 	display: flex;
+	flex-shrink: 0;
+	align-items: center;
 	gap: var(--space-sm);
 	flex-wrap: wrap;
 }
 
-.recipe-pagination {
+.recipe-browser-results {
 	display: flex;
-	align-items: center;
-	justify-content: space-between;
+	flex-direction: column;
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
 	gap: var(--space-md);
+	margin-inline: calc(var(--space-md) * -1);
+	padding: 0 var(--space-md) var(--space-md);
+}
+
+.recipe-browser-results > * {
+	flex-shrink: 0;
+}
+
+.recipe-pagination {
+	flex-shrink: 0;
+	margin: 0 calc(var(--space-md) * -1);
+	padding-inline: var(--space-md);
+	background-color: var(--pico-secondary-background);
 }
 
 .pagination-controls {
@@ -165,33 +193,23 @@
 }
 
 .recipe-search {
-	display: flex;
-	align-items: center;
-	gap: var(--space-sm);
-	flex: 1;
 	min-width: 200px;
-	padding: 0 var(--space-sm);
-	border: 1px solid var(--accent-border);
-	border-radius: var(--radius-sm);
-	background-color: var(--pico-background);
 }
 
-.recipe-search svg {
-	flex-shrink: 0;
+.recipe-search > svg {
+	position: absolute;
+	inset-inline-start: var(--space-sm);
 	color: var(--pico-secondary);
+	pointer-events: none;
 }
 
-.recipe-search input {
-	flex: 1;
-	border: none;
-	background: transparent;
-	margin: 0;
-	color: var(--text-color);
+.recipe-search > .ui-search-control {
+	padding-inline-start: var(--space-xl);
 }
 
-.recipe-search input:focus {
-	outline: none;
-	box-shadow: none;
+.recipe-search > .ui-search-clear {
+	right: auto;
+	inset-inline-end: var(--ui-search-clear-inset, var(--space-sm));
 }
 
 .recipe-browser-controls select {
@@ -367,13 +385,19 @@ html[data-layout="texlyre-wide"]
 	white-space: nowrap;
 }
 
+.recipe-browser .recipe-actions :is(.action-button, .recipe-version-select) {
+	height: var(--button-height-sm);
+	min-height: var(--button-height-sm);
+	max-height: var(--button-height-sm);
+	border-radius: var(--ui-button-radius, var(--radius-sm));
+	padding-block: 0;
+}
+
 .recipe-actions .recipe-version-select {
-	font-size: 0.85rem;
-	padding: var(--space-xs) calc(var(--space-lg) + var(--space-sm))
-		var(--space-xs) var(--space-xs);
-	border: 1px solid var(--accent-border);
-	border-radius: var(--radius-sm);
-	background-color: var(--pico-background);
+	font-size: var(--ui-button-font-size, var(--font-size-ui));
+	line-height: var(--ui-button-line-height, 1.2);
+	padding-inline-start: var(--space-sm);
+	padding-inline-end: var(--space-xl);
 	margin: 0;
 	width: min-content;
 	flex: 0 0 auto;
@@ -453,6 +477,12 @@ html[data-layout="texlyre-wide"]
 	border: 1px dashed var(--accent-border);
 	border-radius: var(--radius-sm);
 	background-color: var(--pico-secondary-background);
+}
+
+.recipe-mode-picker .ui-split-button {
+	--ui-joined-control-height: auto;
+	--ui-joined-control-padding: var(--ui-button-padding, var(--space-ss) 0.8rem);
+	--ui-split-icon-size: 1em;
 }
 
 .recipe-mode-picker-label {
@@ -720,6 +750,15 @@ html[data-layout="texlyre-wide"]
 
 .recipe-actions .action-button {
 	min-height: var(--ui-action-control-height);
+}
+
+.recipe-actions-utility .ui-split-button {
+	--ui-button-radius: var(--ui-icon-button-radius, var(--radius-sm));
+	--ui-joined-control-height: var(
+		--ui-icon-button-size,
+		var(--control-height-compact)
+	);
+	--ui-joined-control-padding: var(--ui-icon-button-padding, var(--space-xs));
 }
 
 .recipe-variables > .ui-field {

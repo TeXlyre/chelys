@@ -24,6 +24,51 @@ class RecipeRegistry {
 	private baseUrl: string | null = null;
 	private indexCache: RegistryEntry[] | null = null;
 	private indexCacheKey: string | null = null;
+	private pending: { key: string; promise: Promise<RegistryEntry[]> } | null = null;
+	private lastAttempt = 0;
+	private attemptedKey: string | null = null;
+	private timer: ReturnType<typeof setInterval> | null = null;
+	private error: string | null = null;
+
+	private urls(): string[] {
+		return [
+			...new Set(
+				this.getBaseUrl()
+					.split(/[,\n]/)
+					.map((url) => url.trim())
+					.filter(Boolean),
+			),
+		];
+	}
+
+	snapshot() {
+		const key = JSON.stringify(this.urls());
+		return {
+			entries: this.indexCacheKey === key ? this.indexCache ?? [] : [],
+			refreshing: this.pending?.key === key,
+			error: this.attemptedKey === key ? this.error : null,
+		};
+	}
+
+	startUpdateChecks(): void {
+		if (this.timer) return;
+		const check = () => {
+			const minutes = getStoredSetting<number>('recipeUpdateCheckMinutes');
+			const key = JSON.stringify(this.urls());
+			if (this.pending?.key === key) return;
+			const changed = this.attemptedKey !== key;
+			if (
+				changed ||
+				(minutes > 0 && Date.now() - this.lastAttempt >= minutes * 60_000)
+			)
+				void this.list(false).catch((error) =>
+					console.warn('[RecipeRegistry] Update check failed:', error),
+				);
+		};
+		check();
+		// Read the current account's settings, including changes made through the CLI.
+		this.timer = setInterval(check, 5000);
+	}
 
 	setBaseUrl(url: string): void {
 		if (url !== this.baseUrl) {
@@ -41,18 +86,41 @@ class RecipeRegistry {
 	}
 
 	async list(useCache = true): Promise<RegistryEntry[]> {
-		const urls = [
-			...new Set(
-				this.getBaseUrl()
-					.split(/[,\n]/)
-					.map((url) => url.trim())
-					.filter(Boolean),
-			),
-		];
-		const cacheKey = JSON.stringify(urls);
-		if (useCache && this.indexCache && this.indexCacheKey === cacheKey)
+		const urls = this.urls();
+		const key = JSON.stringify(urls);
+		if (this.pending?.key === key) return this.pending.promise;
+		if (useCache && this.indexCacheKey === key && this.indexCache)
 			return this.indexCache;
-		if (!urls.length) return [];
+		this.attemptedKey = key;
+		this.lastAttempt = Date.now();
+		const promise = this.fetchEntries(urls)
+			.then(({ entries, partial }) => {
+				if (
+					JSON.stringify(this.urls()) === key &&
+					this.pending?.promise === promise
+				) {
+					this.indexCache = entries;
+					this.indexCacheKey = key;
+					this.error = partial ? 'Some recipe registries are unavailable' : null;
+				}
+				return entries;
+			})
+			.catch((error: unknown) => {
+				if (this.pending?.promise === promise)
+					this.error = error instanceof Error ? error.message : String(error);
+				throw error;
+			})
+			.finally(() => {
+				if (this.pending?.promise === promise) this.pending = null;
+			});
+		this.pending = { key, promise };
+		return promise;
+	}
+
+	private async fetchEntries(
+		urls: string[],
+	): Promise<{ entries: RegistryEntry[]; partial: boolean }> {
+		if (!urls.length) return { entries: [], partial: false };
 		const responses = await Promise.allSettled(
 			urls.map((url) => this.fetchIndex(url)),
 		);
@@ -70,15 +138,14 @@ class RecipeRegistry {
 		}
 		if (!successes)
 			throw new Error('No configured recipe registry is reachable');
-		const result = [...entries.values()];
-		// Do not cache partial failures, so a later refresh can restore them.
-		this.indexCache = successes === urls.length ? result : null;
-		this.indexCacheKey = cacheKey;
-		return result;
+		return { entries: [...entries.values()], partial: successes !== urls.length };
 	}
 
 	private async fetchIndex(url: string): Promise<RegistryEntry[]> {
-		const response = await fetch(url, { cache: 'no-cache' });
+		const response = await fetch(url, {
+			cache: 'no-cache',
+			signal: AbortSignal.timeout(20_000),
+		});
 		if (!response.ok) throw new Error(`Registry returned ${response.status}`);
 		const data = (await response.json()) as RegistryIndex;
 		return Array.isArray(data.categories)
@@ -112,14 +179,17 @@ class RecipeRegistry {
 			: [];
 	}
 
-	async fetchRecipe(entry: RegistryEntry, version?: string): Promise<Recipe> {
+	async fetchRecipe(entry: RegistryEntry, version?: string, includeAssets = true): Promise<Recipe> {
 		const selected = version
 			? normalizeVersions(entry).find((item) => item.version === version)
 			: null;
 		if (version && !selected)
 			throw new Error(`Recipe version not found: ${entry.id}@${version}`);
 		const manifestUrl = selected?.manifestUrl ?? entry.manifestUrl;
-		const response = await fetch(manifestUrl, { cache: 'no-cache' });
+		const response = await fetch(manifestUrl, {
+			cache: 'no-cache',
+			signal: AbortSignal.timeout(30_000),
+		});
 		if (!response.ok) {
 			throw new Error(`Could not fetch "${entry.name}" (${response.status})`);
 		}
@@ -145,9 +215,13 @@ class RecipeRegistry {
 			source: 'registry',
 		};
 		recipe.sourceUrl = manifestUrl.replace(/[^/]*$/, '');
-		await this.inlineIcon(recipe);
-		await this.inlineDockerfiles(recipe);
+		if (includeAssets) await this.hydrateRecipe(recipe);
 		return recipe;
+	}
+
+	async hydrateRecipe(recipe: Recipe, includeDockerfiles = true): Promise<void> {
+		await this.inlineIcon(recipe);
+		if (includeDockerfiles) await this.inlineDockerfiles(recipe);
 	}
 
 	private resolveSource(recipe: Recipe, value: string): string {
@@ -160,7 +234,7 @@ class RecipeRegistry {
 		if (recipe.icon || !recipe.iconUrl) return;
 		try {
 			const iconUrl = this.resolveSource(recipe, recipe.iconUrl);
-			const response = await fetch(iconUrl, { cache: 'no-cache' });
+			const response = await fetch(iconUrl, { cache: 'no-cache', signal: AbortSignal.timeout(30_000) });
 			if (!response.ok) return;
 			const type = response.headers.get('content-type') ?? '';
 			if (type.includes('svg') || iconUrl.endsWith('.svg')) {
@@ -175,13 +249,13 @@ class RecipeRegistry {
 		}
 	}
 
-	private async inlineDockerfiles(recipe: Recipe): Promise<void> {
+	async inlineDockerfiles(recipe: Recipe): Promise<void> {
 		for (const mode of recipe.modes) {
 			if (mode.kind !== 'docker') continue;
 			const docker = mode as DockerMode;
 			if (docker.dockerfile || !docker.dockerfileUrl) continue;
 			const dockerfileUrl = this.resolveSource(recipe, docker.dockerfileUrl);
-			const response = await fetch(dockerfileUrl, { cache: 'no-cache' });
+			const response = await fetch(dockerfileUrl, { cache: 'no-cache', signal: AbortSignal.timeout(30_000) });
 			if (!response.ok) {
 				throw new Error(`Could not fetch Dockerfile (${response.status})`);
 			}

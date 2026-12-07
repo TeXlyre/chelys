@@ -291,6 +291,6 @@ test('OS login registration uses shared setting controls and follows ownership a
 	);
 	assert.match(
 		read('src/settings/registry.ts'),
-		/Only desktop-managed backends stop when the desktop quits/,
+		/Choose whether to hide the window or quit Chelys and stop its backend/,
 	);
 });

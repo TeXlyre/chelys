@@ -20,6 +20,7 @@ const config: ChelysConfig = {
 				themeVariant: 'light',
 				recipeRegistryUrl:
 					'https://texlyre.github.io/chelys-recipes/api/recipes.json',
+				recipeUpdateCheckMinutes: 30,
 				enableCodedSeeds: false,
 				collabSignalingServers: 'wss://ywebrtc.texlyre.org',
 				headlessSignalingOrigin: 'http://localhost:5173',

@@ -179,8 +179,11 @@ pub fn run() {
                 if behavior == CloseBehavior::Tray && window.app_handle().tray_by_id("main").is_some() {
                     if window.hide().is_ok() {
                         api.prevent_close();
+                        return;
                     }
                 }
+                api.prevent_close();
+                window.app_handle().exit(0);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -203,9 +206,9 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("...")
-        .run(move |_app, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
-                instance::cleanup(&_app.state::<instance::InstanceState>());
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                instance::quit(app, api);
             }
         });
 }

@@ -4,10 +4,10 @@ import {
 	type ReactNode,
 	createContext,
 	useEffect,
-	useMemo,
 	useState,
 } from 'react';
 
+import { t } from '@/i18n';
 import { pluginTypeRegistry } from '../plugin-host/PluginTypeRegistry';
 import type {
 	ContainerEngine,
@@ -17,6 +17,7 @@ import type {
 	RecipeStatus,
 	RegistryEntry,
 } from '../plugin-host/types';
+import type { InstallMethod } from '../plugin-host/installOptions';
 import { localCommand } from '../control/localClient';
 import { registerChelysPlugins } from '../runtime/registerPlugins';
 
@@ -51,6 +52,11 @@ interface PluginHostContextType {
 		version?: string,
 	) => Promise<Recipe>;
 	updatesAvailable: Map<string, string>;
+	installedMethods: Record<string, string>;
+	installedVersions: Record<string, string | null>;
+	registryRefreshing: boolean;
+	registryError: string | null;
+	update: (id: string, version?: string, method?: InstallMethod) => Promise<void>;
 	setVariables: (
 		recipeId: string,
 		values: Record<string, string>,
@@ -89,6 +95,11 @@ export const PluginHostContext = createContext<PluginHostContextType>({
 		throw new Error('Not implemented');
 	},
 	updatesAvailable: new Map(),
+	installedMethods: {},
+	installedVersions: {},
+	registryRefreshing: false,
+	registryError: null,
+	update: async () => {},
 	setVariables: async () => {},
 	getContainerEngineOverride: () => null,
 	setContainerEngineOverride: async () => {},
@@ -99,6 +110,10 @@ type RecipeSnapshot = {
 	recipes: Recipe[];
 	statuses: Record<string, RecipeStatus>;
 	engines: Record<string, ContainerEngine | null>;
+	registry: { entries: RegistryEntry[]; refreshing: boolean; error: string | null };
+	updates: Record<string, string>;
+	installedMethods: Record<string, string>;
+	installedVersions: Record<string, string | null>;
 };
 
 /** One recipe model for the full desktop UI, CLI and remote control. */
@@ -110,7 +125,13 @@ export const PluginHostProvider: React.FC<{ children: ReactNode }> = ({
 	);
 	const [members, setMembers] = useState<Record<string, MemberStatus[]>>({});
 	const [recipes, setRecipes] = useState<Recipe[]>([]);
-	const [registry, setRegistry] = useState<RegistryEntry[]>([]);
+	const [registryState, setRegistryState] = useState<RecipeSnapshot['registry']>({ entries: [], refreshing: false, error: null });
+	const [refreshRequested, setRefreshRequested] = useState(false);
+	const [updatesAvailable, setUpdatesAvailable] = useState(new Map<string, string>());
+	const [installedMethods, setInstalledMethods] = useState<Record<string, string>>({});
+	const [installedVersions, setInstalledVersions] = useState<
+		Record<string, string | null>
+	>({});
 	const [engines, setEngines] = useState<
 		Record<string, ContainerEngine | null>
 	>({});
@@ -122,28 +143,24 @@ export const PluginHostProvider: React.FC<{ children: ReactNode }> = ({
 		setMembers(snapshot.members ?? {});
 		setStatuses(new Map(Object.entries(snapshot.statuses)));
 		setEngines(snapshot.engines);
+		setRegistryState(snapshot.registry);
+		setUpdatesAvailable(new Map(Object.entries(snapshot.updates)));
+		setInstalledMethods(snapshot.installedMethods ?? {});
+		setInstalledVersions(snapshot.installedVersions ?? {});
 		return snapshot.recipes;
 	};
 	const refreshRegistry = async () => {
-		const entries = await localCommand<RegistryEntry[]>(
-			'recipes.registry.refresh',
-		);
-		setRegistry(entries);
-	};
-	const updatesAvailable = useMemo(() => {
-		const updates = new Map<string, string>();
-		for (const recipe of recipes) {
-			const found = registry.find((entry) => entry.id === recipe.id);
-			if (
-				found?.version &&
-				recipe.version &&
-				found.version !== recipe.version
-			) {
-				updates.set(recipe.id, found.version);
-			}
+		setRefreshRequested(true);
+		try {
+			await localCommand('recipes.registry.refresh');
+		} catch (error) {
+			setRegistryState((previous) => ({ ...previous, error: error instanceof Error ? error.message : String(error) }));
+			throw error;
+		} finally {
+			await refresh().catch(() => undefined);
+			setRefreshRequested(false);
 		}
-		return updates;
-	}, [registry, recipes]);
+	};
 
 	useEffect(() => {
 		let alive = true;
@@ -153,9 +170,6 @@ export const PluginHostProvider: React.FC<{ children: ReactNode }> = ({
 				if (alive) setIsReady(true);
 			})
 			.catch((error) => console.error('[Chelys] Cannot load recipes', error));
-		void refreshRegistry().catch((error) =>
-			console.warn('[Chelys] Registry unavailable', error),
-		);
 		const timer = setInterval(() => {
 			if (alive)
 				void refresh()
@@ -182,6 +196,25 @@ export const PluginHostProvider: React.FC<{ children: ReactNode }> = ({
 			await refresh().catch(() => undefined);
 		}
 	};
+	const installWithVolumes = async (
+		command: 'recipes.install' | 'recipes.update',
+		id: string,
+		params: Record<string, unknown>,
+	) => {
+		try {
+			await callAndRefresh(command, { id, ...params });
+		} catch (error) {
+			const recipe = recipes.find((item) => item.id === id);
+			if (
+				!String(error).includes('Storage volume initialization cancelled') ||
+				recipe?.type !== 'storage' ||
+				params.mode !== 'docker' ||
+				!window.confirm(t('The storage recipe requires empty container volumes. Initialize them now? Existing data will not be deleted.'))
+			) throw error;
+			await callAndRefresh(command, { id, ...params, initializeVolumes: true });
+		}
+	};
+
 	const save = async (recipe: Recipe): Promise<Recipe> => {
 		const saved = await localCommand<Recipe>('recipes.save', { recipe });
 		await refresh();
@@ -217,30 +250,7 @@ export const PluginHostProvider: React.FC<{ children: ReactNode }> = ({
 				members,
 				statuses,
 				isReady,
-				install: async (id, mode, source) => {
-					try {
-						await callAndRefresh('recipes.install', { id, mode, source });
-					} catch (error) {
-						const missing = String(error).includes(
-							'Storage volume initialization cancelled',
-						);
-						const recipe = recipes.find((item) => item.id === id);
-						if (!missing || recipe?.type !== 'storage' || mode !== 'docker')
-							throw error;
-						if (
-							!window.confirm(
-								'The storage recipe requires empty container volumes. Initialize them now? Existing data will not be deleted.',
-							)
-						)
-							throw error;
-						await callAndRefresh('recipes.install', {
-							id,
-							mode,
-							source,
-							initializeVolumes: true,
-						});
-					}
-				},
+				install: (id, mode, source) => installWithVolumes('recipes.install', id, { mode, source }),
 				cancelInstall: (id) => callAndRefresh('recipes.cancelInstall', { id }),
 				run: (id) => callAndRefresh('recipes.run', { id }),
 				stop: (id) => callAndRefresh('recipes.stop', { id }),
@@ -248,7 +258,12 @@ export const PluginHostProvider: React.FC<{ children: ReactNode }> = ({
 				remove: (id) => callAndRefresh('recipes.remove', { id }),
 				uninstall: (id) => callAndRefresh('recipes.uninstall', { id }),
 				importRecipe,
-				registry,
+				registry: registryState.entries,
+				registryRefreshing: refreshRequested || registryState.refreshing,
+				registryError: registryState.error,
+				installedMethods,
+				installedVersions,
+				update: (id, version, method) => installWithVolumes('recipes.update', id, { version, ...method }),
 				refreshRegistry,
 				installFromRegistry,
 				updatesAvailable,
